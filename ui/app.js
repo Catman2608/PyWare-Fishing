@@ -542,6 +542,10 @@ document.addEventListener("click", (e) => {
     }
 });
 
+async function selectRatio() {
+    await pywebview.api.select_ratio();
+}
+
 function normalizeHexColor(hex) {
     hex = String(hex || "").trim();
     if (!validHexColor.test(hex)) {

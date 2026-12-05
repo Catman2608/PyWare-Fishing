@@ -82,7 +82,7 @@
     "logging_mode": "Screenshot",
     "logging_url": "https://discord.com/api/webhooks/1573867764446134493/2NvbY5YBXMhQlWAOdar2_oCB80o1jnNQOfXLUDxD80U4lYOP30ZNATj7fBOCRGcrE1N3",
     "user_id": "None",
-    "logging_name": "Solar Fishing V5",
+    "logging_name": "PyWare Fishing V5",
     "logging_cycle": "10",
     "auto_totem": "off",
     "second_totem": "off",

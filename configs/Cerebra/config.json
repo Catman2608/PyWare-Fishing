@@ -82,7 +82,7 @@
     "logging_mode": "Screenshot",
     "logging_trigger": "Time",
     "logging_url": "None",
-    "logging_name": "Solar Fishing V5",
+    "logging_name": "PyWare Fishing V5",
     "logging_cycle": "10",
     "logging_time": "150",
     "auto_totem_mode": "Time",

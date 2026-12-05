@@ -810,3 +810,85 @@ button {
     text-shadow:
         0 0 18px var(--accent-glow);
 }
+
+/* ── About Tab ── */
+.credits {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-bottom: 20px;
+}
+
+.credit-item {
+    display: grid;
+    grid-template-columns: 64px 1fr;
+    gap: 12px;
+    align-items: center;
+}
+
+.credit-avatar {
+    width: 64px;
+    height: 64px;
+    object-fit: cover;
+    border-radius: 6px;
+    border: 1px solid var(--border-card);
+    background: var(--bg-box);
+}
+
+.credit-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.credit-name {
+    font-weight: 600;
+    font-size: 15px;
+    background: linear-gradient(to right, var(--left-gradient), var(--right-gradient));
+    -webkit-background-clip: text;
+    background-clip: text;
+    -webkit-text-fill-color: transparent;
+    color: transparent;
+}
+
+.credit-role {
+    font-size: 13px;
+    color: var(--text-primary);
+}
+
+.disclaimer {
+    margin-top: 8px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border-card);
+}
+
+.disclaimer strong {
+    color: #ff6b6b;
+    font-size: 13px;
+    letter-spacing: 0.3px;
+}
+
+.disclaimer p {
+    margin: 6px 0 0 0;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}
+
+.resource-links {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.resource-links a {
+    color: #4ecdc4;
+    text-decoration: none;
+    font-size: 14px;
+    width: fit-content;
+}
+
+.resource-links a:hover {
+    text-decoration: underline;
+    color: #6ee7de;
+}

@@ -1760,6 +1760,278 @@ class StatusOverlay:
         self._overlay_window = None
         self._open = False
         self._visible = False
+
+class PointSelect:
+    """
+    Fullscreen overlay for selecting a screen point as normalized ratios (0-1).
+    Captures a frozen screenshot (menu bar cropped so it matches the frameless window), renders it in the canvas, and returns the picked ratios.
+    """
+    # Prevent Pywebview From Walking This Object When The Main Api Is Js_Api
+    # (Window.Native.Accessibilityobject.Bounds Recursion / Webview2 Com).
+    _serializable = False
+    HTML_FILE = os.path.join(UI_PATH, "point_select.html")
+    def __init__(self, parent_app):
+        self.parent = parent_app
+        self.overlay_window = None
+        self._open = False
+        self._visible = False
+        self.last_picked = None
+        self._cancelled = False
+        self._field_id = None
+        self._scale = 1.0
+        self._screen_capture = None
+        self._screenshot_b64 = None
+        self.roblox_bounds = {}
+        self.left = 0
+        self.top = 0
+        self.width = 0
+        self.height = 0
+    def is_open(self):
+        return self._open and self.overlay_window is not None
+
+    def _capture_and_crop(self):
+        """Capture full screen and remove the macOS menu bar strip so the
+        image matches the frameless window geometry (no menu bar)."""
+        frame = self.parent.capture_single_frame()
+        if frame is None:
+            return None
+
+        if frame.ndim == 3 and frame.shape[2] == 4:
+            frame = frame[:, :, :3].copy()
+        menu_offset = get_macos_menu_offset()
+        scale = get_scale_factor()
+        if scale <= 0:
+            scale = 1.0
+        self._scale = scale
+        if menu_offset > 0:
+            crop = int(round(menu_offset * scale))
+            if 0 < crop < frame.shape[0]:
+                frame = frame[crop:, :, :].copy()
+        return frame
+
+    def _encode_screenshot(self, frame):
+        """Encode BGR numpy frame as a JPEG data-URL for the canvas."""
+        if frame is None:
+            return None
+
+        try:
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not ok:
+                return None
+
+            b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+            return "data:image/jpeg;base64," + b64
+
+        except Exception:
+            return None
+
+    def show(self, field_id=None, roblox_bounds={}):
+        """Open the point selector overlay. Optional field_id is the settings
+        field that should receive the picked ratios (e.g. 'mirror_ratio').
+        Thin js_api object — only exposes the methods the HTML page calls.
+        Do NOT pass `self` (or any object that holds a reference to the pywebview Window): on macOS Cocoa that triggers infinite recursion
+        via AccessibilityObject.Bounds.
+        """
+        try:
+            self.roblox_bounds = roblox_bounds
+        except:
+            self.roblox_bounds = {}
+        if self._open and self.overlay_window:
+            return
+
+        outer = self
+        class _PointSelectApi:
+            def window_ready(self, win_x, win_y, width=None, height=None):
+                return outer.window_ready(win_x, win_y, width, height)
+
+            def get_screenshot_data(self):
+                return outer.get_screenshot_data()
+
+            def get_geometry(self):
+                return outer.get_geometry()
+
+            def pick_point(self, ratio_x, ratio_y):
+                return outer.pick_point(ratio_x, ratio_y)
+
+            def close_point_select(self):
+                return outer.close_point_select()
+
+        self.last_picked = None
+        self._cancelled = False
+        self._field_id = field_id
+        self._screen_capture = self._capture_and_crop()
+        self._screenshot_b64 = self._encode_screenshot(self._screen_capture)
+        menu_offset = get_macos_menu_offset()
+        win_h = max(1, SCREEN_HEIGHT - menu_offset)
+        self.left = SCREEN_LEFT
+        self.top = SCREEN_TOP + int(round(menu_offset))
+        self.width = SCREEN_WIDTH
+        self.height = win_h
+        self.overlay_window = webview.create_window("Point Select", self.HTML_FILE, js_api=_PointSelectApi(), transparent=False, frameless=True, easy_drag=False, on_top=True, resizable=False, focus=True, width=self.width, height=self.height, x=self.left, y=self.top, background_color="#000000")
+        self._open = True
+        self._visible = True
+        self.overlay_window.events.closed += self._on_closed
+        if sys.platform == "win32":
+            def maximize_point_select():
+                try:
+                    hwnd = _get_hwnd(self.overlay_window)
+                    if hwnd:
+                        user32.ShowWindow(wintypes.HWND(hwnd), SW_MAXIMIZE)
+                except Exception:
+                    pass
+
+            self.overlay_window.events.shown += maximize_point_select
+    def hide(self):
+        """Destroys the current window instance completely.
+        Destroy is scheduled off the JS-API thread to avoid pywebview deadlock.
+        """
+        win = self.overlay_window
+        if not win or not self._open:
+            self._open = False
+            self._visible = False
+            return
+
+        self._open = False
+        self._visible = False
+        self.overlay_window = None
+        _schedule_webview_destroy(win, after=self._on_closed)
+    def window_ready(self, win_x, win_y, width=None, height=None):
+        """JS signals the page is ready — push screenshot."""
+        if self._screenshot_b64 and self.overlay_window and self._open:
+            try:
+                self.overlay_window.evaluate_js("window.__applyScreenshot && window.__applyScreenshot()")
+            except Exception:
+                pass
+
+        return None
+
+    def get_screenshot_data(self):
+        """Return the data-URL of the frozen (menu-bar-cropped) screenshot."""
+        return self._screenshot_b64 or ""
+
+    def get_geometry(self):
+        """Return logical screen geometry so JS can compute full-screen ratios.
+        menu_offset is the height of the cropped menu bar (logical pixels).
+        screen_w / screen_h are the full logical screen dimensions.
+        roblox_bounds (if any) are in logical screen coordinates."""
+        menu_offset = get_macos_menu_offset()
+        bounds = self.roblox_bounds or {}
+        try:
+            rb = {
+                "left": float(bounds.get("left", 0)),
+                "top": float(bounds.get("top", 0)),
+                "width": float(bounds.get("width", 0)),
+                "height": float(bounds.get("height", 0)),
+            }
+        except (TypeError, ValueError):
+            rb = {"left": 0, "top": 0, "width": 0, "height": 0}
+
+        return {
+            "menu_offset": float(menu_offset),
+            "screen_w": float(SCREEN_WIDTH),
+            "screen_h": float(SCREEN_HEIGHT),
+            "screen_left": float(SCREEN_LEFT),
+            "screen_top": float(SCREEN_TOP),
+            "roblox": rb,
+        }
+    def pick_point(self, ratio_x, ratio_y):
+        """Called by JS when the user clicks.
+        ratio_x / ratio_y are already normalized 0-1 relative to the overlay
+        viewport (computed in JS from clientX/Y ÷ innerWidth/Height).
+        If roblox_bounds were provided, convert to be relative to the Roblox
+        window (0,0 = Roblox top-left, 1,1 = Roblox bottom-right)."""
+        if not self.is_open():
+            return None
+
+        try:
+            rx = max(0.0, min(1.0, float(ratio_x)))
+            ry = max(0.0, min(1.0, float(ratio_y)))
+        except (TypeError, ValueError):
+            return None
+
+        # Convert viewport ratio → screen logical pixel
+        menu_offset = get_macos_menu_offset()
+        screen_x = SCREEN_LEFT + rx * self.width
+        screen_y = SCREEN_TOP + menu_offset + ry * self.height
+
+        # If Roblox bounds are available, re-normalize against them
+        bounds = self.roblox_bounds or {}
+        try:
+            r_left = float(bounds.get("left", 0))
+            r_top = float(bounds.get("top", 0))
+            r_w = float(bounds.get("width", 0))
+            r_h = float(bounds.get("height", 0))
+        except (TypeError, ValueError):
+            r_w = r_h = 0
+
+        if r_w > 0 and r_h > 0:
+            rx = (screen_x - r_left) / r_w
+            ry = (screen_y - r_top) / r_h
+        # else: leave as viewport-relative ratios
+
+        self.last_picked = (rx, ry)
+        self._cancelled = False
+        label = f"{rx:.3f}, {ry:.3f}"
+        # Write into settings vars when a target key was provided
+        field_id = self._field_id
+        if field_id:
+            try:
+                self.parent.vars[field_id] = label
+            except Exception:
+                pass
+
+        # Notify the main webview so the input updates
+        self._notify_main_ui(label, field_id)
+        try:
+            self.parent.set_status(f"Selected point: {label}")
+        except Exception:
+            pass
+
+        self.hide()
+        return label
+
+    def close_point_select(self):
+        """Called by JS on Escape — cancel without picking."""
+        if not self.is_open():
+            return
+
+        self._cancelled = True
+        self.last_picked = None
+        try:
+            self.parent.set_status("Point select cancelled")
+        except Exception:
+            pass
+
+        self.hide()
+    def _notify_main_ui(self, label, field_id=None):
+        """Push the picked ratios into the main pywebview window."""
+        try:
+            safe = str(label).replace("\\", "\\\\").replace("'", "\\'")
+            key_js = "null"
+            if field_id:
+                key_js = "'" + str(field_id).replace("\\", "\\\\").replace("'", "\\'") + "'"
+            script = (
+                f"(function(){{"
+                f"var v='{safe}',k={key_js};"
+                f"if(window.onPointPicked)window.onPointPicked(v,k);"
+                f"if(k){{var el=document.getElementById(k)||document.querySelector('[data-point-key=\"'+k+'\"]')"
+                f"||document.querySelector('input[name=\"'+k+'\"]');"
+                f"if(el){{el.value=v;el.dispatchEvent(new Event('input',{{bubbles:true}}));"
+                f"el.dispatchEvent(new Event('change',{{bubbles:true}}));}}"
+                f"}}"
+                f"}})()"
+            )
+            if webview.windows:
+                webview.windows[0].evaluate_js(script)
+        except Exception:
+            pass
+
+    def _on_closed(self, *args):
+        """Lifecycle cleanup when the overlay is destroyed."""
+        self.overlay_window = None
+        self._open = False
+        self._visible = False
+        self._screenshot_b64 = None
 class SetupGuide(ctk.CTk):
     def __init__(self, error, stealer, pirated_build):
         super().__init__()
@@ -1969,6 +2241,7 @@ class Api:
         self.eyedropper = Eyedropper(self)
         self.fish_overlay = FishOverlay(self)
         self.status_overlay = StatusOverlay(self)
+        self.point_select = PointSelect(self)
         # Safe Defaults Before Key Listener Starts (Will Be Overwritten By Load_Misc_Settings)
         self.js_version_info = {}
         scale = get_scale_factor()
@@ -2778,6 +3051,24 @@ class Api:
         return {"left": left, "top": top, "width": width, "height": height}
 
     # Point Select
+    def select_ratio(self):
+        """Open the point selector overlay.
+        field_id (optional): settings field name to write the result into
+        (e.g. 'mirror_ratio'). The main UI is also notified via
+        onPointPicked and by updating the matching input element.
+        """
+        if not hasattr(self, "point_select") or self.point_select is None:
+            self.point_select = PointSelect(self)
+        # Detect Roblox
+        self.roblox_bounds = self.detect_roblox()
+        # Toggle off if already open
+        if self.point_select.is_open():
+            self.point_select.hide()
+            return None
+
+        self.point_select.show(None, self.roblox_bounds)
+        return None
+    
     def start_eyedropper(self, color_key=None):
         """Open the color picker overlay.
         color_key (optional): settings field name to write the result into
@@ -4802,7 +5093,7 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
         white_abs_top = 0
         green_abs_top = 0
         fish_overlay = self.vars["fish_overlay"]
-        if fish_overlay == "on":
+        if fish_overlay == True:
             self.fish_overlay.resize(shake_right, shake_top, 35, shake_height)
         # Loop
         while self.macro_running:
@@ -4877,20 +5168,32 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
             white_found = False
             if green_found:
                 # White scan area in shake coords: x = green left..right, y = green top..shake bottom
-                # White can never be above green, so start the crop at green_abs_top.
                 wl = max(0, green_abs_left)
                 wr = min(shake_width, green_abs_right)
                 wt = max(0, green_abs_top)      # <-- was 0
                 wb = shake_height
-                white_img = shake_img[wt:wb, wl:wr]
-                w_left_rel, w_top_rel = self.pixel_search_all( white_img, "white_cast_color", "white_cast_tolerance" )
-                w_right_rel, w_bottom_rel = self.pixel_search_all( white_img, "white_cast_color", "white_cast_tolerance", 1 )
-                if (w_top_rel is not None and w_bottom_rel is not None and w_left_rel is not None and w_right_rel is not None):
-                    white_abs_left = w_left_rel + wl
-                    white_abs_top = w_top_rel + wt
-                    white_abs_right = w_right_rel + wl
-                    white_abs_bottom = w_bottom_rel + wt
-                    white_found = True
+
+                # Guard: ensure the slice is non-empty and valid
+                if wr <= wl or wb <= wt:
+                    # Degenerate green bounds -> fall back to full shake scan for white
+                    white_img = shake_img
+                    wl, wt = 0, 0
+                else:
+                    white_img = shake_img[wt:wb, wl:wr]
+
+                # Optional safety: bail out if still empty
+                if white_img is None or white_img.size == 0:
+                    white_found = False
+                else:
+                    w_left_rel, w_top_rel = self.pixel_search_all(white_img, "white_cast_color", "white_cast_tolerance")
+                    w_right_rel, w_bottom_rel = self.pixel_search_all(white_img, "white_cast_color", "white_cast_tolerance", 1)
+                    if (w_top_rel is not None and w_bottom_rel is not None
+                            and w_left_rel is not None and w_right_rel is not None):
+                        white_abs_left = w_left_rel + wl
+                        white_abs_top = w_top_rel + wt
+                        white_abs_right = w_right_rel + wl
+                        white_abs_bottom = w_bottom_rel + wt
+                        white_found = True
             else:
                 # Full scan of shake_img
                 w_left_rel, w_top_rel = self.pixel_search_all( shake_img, "white_cast_color", "white_cast_tolerance" )
@@ -4927,9 +5230,9 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
                 current_distance = shake_height
             # Fish Overlay
             self.fish_overlay.clear()
-            if fish_overlay == "on":
-                self.fish_overlay.draw(5, green_abs_top, 30, green_abs_bottom, "#FF0000")
-                self.fish_overlay.draw(5, white_abs_top, 30, white_abs_bottom, "#00FF00")
+            if fish_overlay == True:
+                self.fish_overlay.draw(5, green_abs_top, 30, green_abs_bottom, "red")
+                self.fish_overlay.draw(5, white_abs_top, 30, white_abs_bottom, "green")
             # RELEASE LOGIC (only runs when we have a valid distance)
             if perfect_cast_method == "simple":
                 # Simple (Percentage-Based) Method
@@ -5042,7 +5345,8 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
                                 else:
                                     reaction_delay = 0.049
                                     timing_key = "perfect_cast_timing_1600_plus"
-                                self.status_overlay.set_line(2, "Velocity: ", f"{timing_key.strip("perfect_cast_timing_").replace("_plus", "+")}")
+                                velocity_overlay = int(timing_key.strip("perfect_cast_timing_").replace("_plus", "+")) - 100
+                                self.status_overlay.set_line(2, "Velocity: ", f"{velocity_overlay}")
                                 timing_adjustment_ms = self._get_var_number(timing_key, 0, int)
                                 reaction_delay += timing_adjustment_ms * 0.001
                                 if time_to_impact <= reaction_delay:
@@ -6135,18 +6439,6 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
         self.ever_note_out_high = False
         pinion_note_ratio_2 = 0
         last_time = time.perf_counter()
-        # Teleport Detection Variables  Prevent Sudden Jumps Unless Consistent
-        # Use Percentage-Based Threshold: If Line Moves > 50% Of Screen Width, It'S Likely Detection Error
-        # At 1032Px Width, 50%  ~516Px, Which Catches Major Detection Errors While Allowing Natural Movement
-        TELEPORT_THRESHOLD_PERCENT = 0.50  # 50% of fish area width
-        TELEPORT_THRESHOLD = int(fish_center_x_relative * TELEPORT_THRESHOLD_PERCENT)  # Convert to pixels
-        TELEPORT_CONFIRM_TIME = 0.15  # Time in seconds to confirm a teleport (150ms)
-        # Tracking For Potential Teleports
-        potential_teleport_target_left = None
-        potential_teleport_target_right = None
-        potential_teleport_left_bar = None
-        potential_teleport_right_bar = None
-        teleport_first_detected_time = None
         initial_target_gap = None
         # Current Minigame Frame Tracking
         bar_size = 0
@@ -6191,8 +6483,6 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
                 shake_img = self.capture_frame[shake_top:fish_bottom, fish_left:fish_right]
                 fish_img = self.capture_frame[fish_top:fish_bottom, fish_left:fish_right]
                 friend_img = self.capture_frame[friend_top:friend_bottom, friend_left:friend_right]
-                noiseform_img = self.capture_frame[noiseform_top:noiseform_bottom, noiseform_left:noiseform_right]
-                frame_interpolation = False
             # Reset Per-Frame Detection So A Failed Line Scan Cannot
             # Reuse Stale Coordinates From The Previous Iteration.
             left_x = None
@@ -6303,83 +6593,73 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
                     bar_center = 0
                     bar_size = 0
             elif fishing_mode == "line":
-                # Line Mode: Handle Cache Logic Inside The Branch
-                line_coords = self._detect_lines_in_frame(fish_img)
-                bar_detected = False
-                fish_detected = False
-                if len(line_coords) > 2:
+                # Line Mode
+                lines = sorted(self._detect_lines_in_frame(fish_img))
+                fish_center_x_relative = int(fish_center_x_relative)
+                if len(lines) > 2:
                     if is_initial_run or initial_target_gap is None:
-                        # Initial Run: Find 2 Closest Lines To Center As Target Lines
-                        distance_coords = sorted([(abs(coord - fish_center_x_relative), coord) for coord in line_coords], key=lambda x: x[0])
+                        # Initial Run: Find the 4 closest lines to the center
+                        distance_coords = sorted([(abs(coord - fish_center_x_relative), coord) for coord in lines], key=lambda x: x[0])
                         target_pair = sorted([distance_coords[0][1], distance_coords[1][1]])
                         fish_x = target_pair[0]
                         fish_x2 = target_pair[1]
                         initial_target_gap = fish_x2 - fish_x
-                        # Find Bars - Closest To Left Of Left Target, Closest To Right Of Right Target
-                        left_candidates = [x for x in line_coords if x < fish_x]
-                        right_candidates = [x for x in line_coords if x > fish_x2]
+
+                        # Find bars - closest to left of left target, closest to right of right target
+                        left_candidates = [x for x in lines if x < fish_x]
+                        right_candidates = [x for x in lines if x > fish_x2]
+                        
                         left_x = max(left_candidates) if left_candidates else fish_x
                         right_x = min(right_candidates) if right_candidates else fish_x2
-                        if int(fish_width / 50) < (fish_x2 - fish_x):
-                            fish_x2 = fish_x + int(fish_width / 50)
-                            right_x = target_pair[1]
-                        # Store For Next Run
-                        last_fish_x = fish_x
-                        last_fish_x2 = fish_x2
-                        last_left_x = left_x
-                        last_right_x = right_x
-                        # print(f"📏 Initial: Target=({fish_x}, {fish_x2}), Gap={initial_target_gap}, Bars=({left_x}, {right_x})")
-                        self.status_overlay.set_line(1, "Initial Positions: ", f"{fish_x}, {left_x}, {right_x}")
-                        is_initial_run = False
                     else:
-                        # Subsequent Runs: Simple Rules
-                        # Rule 1: Find Pair With Gap Matching initial_target_gap
-                        best_gap_diff = float('inf')
+                        # Subsequent Runs: simple rules
+                        # Fish: Line pairs with smallest gap (if smallest gap is larger than biggest gap by 4x keep old positions)
+                        best_gap_diff = fish_width # infinite
                         fish_x = last_fish_x
                         fish_x2 = last_fish_x2
-                        for i in range(len(line_coords) - 1):
-                            curr_left = line_coords[i]
-                            curr_right = line_coords[i + 1]
+                        for i in range(len(lines) - 1):
+                            curr_left = lines[i]
+                            curr_right = lines[i + 1]
                             curr_gap = curr_right - curr_left
                             gap_diff = abs(curr_gap - initial_target_gap)
+
                             if gap_diff < best_gap_diff:
                                 best_gap_diff = gap_diff
                                 fish_x = curr_left
                                 fish_x2 = curr_right
-                        # If Best Gap Is More Than 4X Initial Gap, Keep Old Positions
-                        if fish_x is not None and fish_x2 is not None:
-                            actual_gap = fish_x2 - fish_x
-                        else:
-                            actual_gap = 6 * (SCREEN_WIDTH / 1920)
+                        # If best gap is more than 4x initial gap, keep old positions
+                        actual_gap = fish_x2 - fish_x
                         if actual_gap > initial_target_gap * 4:
                             fish_x = last_fish_x
                             fish_x2 = last_fish_x2
-                        # Rule 2: Bars  Line Closest To Old Bar Position
-                        # Critical: Exclude Target Lines From Bar Candidates
-                        other_lines = [x for x in line_coords if x != fish_x and x != fish_x2]
+                        # Bar: Line pairs closest to old positions (with validation)
+                        other_lines = [x for x in lines if x != fish_x and x != fish_x2]
                         if len(other_lines) >= 2:
-                            # We Have At Least 2 Nontarget Lines - Pick Closest To Last Positions
+                            # We have at least 2 non-target lines - pick closest to last positions
                             if last_left_x is not None:
                                 left_x = min(other_lines, key=lambda x: abs(x - last_left_x))
                             else:
                                 left_x = other_lines[0]
-                            # Find Closest To Last Right Bar (Excluding The One We Picked For Left)
+                            
+                            # Find closest to last right bar (excluding the one we picked for left)
                             remaining_lines = [x for x in other_lines if x != left_x]
                             if remaining_lines and last_right_x is not None:
                                 right_x = min(remaining_lines, key=lambda x: abs(x - last_right_x))
                             elif remaining_lines:
                                 right_x = remaining_lines[0]
                             else:
-                                # Should Not Happen If Len(Other_Lines) > 2
+                                # Should not happen if len(other_lines) >= 2
                                 right_x = last_right_x if last_right_x is not None else fish_x2
                         elif len(other_lines) == 1:
-                            # Only 3 Total Lines (2 Target + 1 Other)
-                            # Assign The Single Line To Closest Bar, Use Last Position For The Other
+                            # Only 3 total lines (2 target + 1 other)
+                            # Assign the single line to closest bar, use last position for the other
                             single_line = other_lines[0]
+                            
                             if last_left_x is not None and last_right_x is not None:
-                                # Determine Which Bar This Line Is Closer To
+                                # Determine which bar this line is closer to
                                 dist_to_left = abs(single_line - last_left_x)
                                 dist_to_right = abs(single_line - last_right_x)
+                                
                                 if dist_to_left < dist_to_right:
                                     left_x = single_line
                                     right_x = last_right_x  # Use last position
@@ -6387,102 +6667,33 @@ Please copy the error and report the bug:\\n{key_error_placeholder}{error_messag
                                     right_x = single_line
                                     left_x = last_left_x  # Use last position
                             else:
-                                # No Previous Positions - Just Assign To Left Bar
+                                # No previous positions - just assign to left bar
                                 left_x = single_line
                                 right_x = fish_x2  # Fallback
                         else:
-                            # No Other Lines Besides Targets (Only 2 Total Lines)
-                            # Use Last Known Bar Positions Only  Never Use Target Lines As Bars
+                            # No other lines besides targets (only 2 total lines)
+                            # Use last known bar positions ONLY - never use target lines as bars
                             left_x = last_left_x if last_left_x is not None else fish_x
                             right_x = last_right_x if last_right_x is not None else fish_x2
-                    # Percentage-Based Anti-Teleport Validation
-                    # Check If Lines Jumped More Than Threshold (Likely Detection Error Or Occlusion)
-                    if last_fish_x is not None and last_fish_x2 is not None:
-                        # Calculate Actual Jump Distances
-                        try: fish_x = float(fish_x)
-                        except: fish_x = fish_width / 2
-                        try: fish_x2 = float(fish_x2)
-                        except: fish_x2 = fish_width / 2
-                        try: left_x = float(left_x)
-                        except: left_x = fish_width / 2
-                        try: right_x = float(right_x)
-                        except: right_x = fish_width / 2
-                        target_left_jump = abs(fish_x - last_fish_x)
-                        target_right_jump = abs(fish_x2 - last_fish_x2)
-                        left_bar_jump = abs(left_x - last_left_x) if last_left_x is not None else 0
-                        right_bar_jump = abs(right_x - last_right_x) if last_right_x is not None else 0
-                        max_jump = max(target_left_jump, target_right_jump, left_bar_jump, right_bar_jump)
-                        # If Movement Exceeds Threshold Percentage Of Screen Width, It Might Be A Teleport
-                        if max_jump > TELEPORT_THRESHOLD:
-                            # Potential Teleport - Check If It'S Consistent At This New Position
-                            if (potential_teleport_target_left == fish_x and potential_teleport_target_right == fish_x2 and potential_teleport_left_bar == left_x and potential_teleport_right_bar == right_x):
-                                # Same Position Detected Again - Track Time
-                                if teleport_first_detected_time is None:
-                                    teleport_first_detected_time = current_time
-                                # Check If Teleport Has Been Consistent Long Enough
-                                time_since_first_detection = current_time - teleport_first_detected_time
-                                if time_since_first_detection >= TELEPORT_CONFIRM_TIME:
-                                    # Teleport Confirmed - Accept New Positions
-                                    # print(f"⚠️ TELEPORT CONFIRMED after {time_since_first_detection:.3f}s - Accepting new positions (jump: {max_jump:.0f}px > {TELEPORT_THRESHOLD}px threshold)")
-                                    self.status_overlay.set_line(1, "Teleport confirmed after: ", time_since_first_detection)
-                                    last_fish_x = fish_x
-                                    last_fish_x2 = fish_x2
-                                    last_left_x = left_x
-                                    last_right_x = right_x
-                                    # Reset Teleport Tracking
-                                    potential_teleport_target_left = None
-                                    potential_teleport_target_right = None
-                                    potential_teleport_left_bar = None
-                                    potential_teleport_right_bar = None
-                                    teleport_first_detected_time = None
-                                else:
-                                    # Still Confirming - Use Old Positions For Tracking
-                                    self.status_overlay.set_line(1, "Potential Teleport: ", f"{max_jump:.0f}px > {TELEPORT_THRESHOLD}px")
-                                    # print(f"⏳ Potential teleport (jump: {max_jump:.0f}px > {TELEPORT_THRESHOLD}px, confirming: {time_since_first_detection:.3f}s/{TELEPORT_CONFIRM_TIME}s) - Using last positions")
-                                    fish_x = last_fish_x
-                                    fish_x2 = last_fish_x2
-                                    left_x = last_left_x
-                                    right_x = last_right_x
-                            else:
-                                # New Potential Teleport Position - Start Tracking
-                                potential_teleport_target_left = fish_x
-                                potential_teleport_target_right = fish_x2
-                                potential_teleport_left_bar = left_x
-                                potential_teleport_right_bar = right_x
-                                teleport_first_detected_time = current_time
-                                # Use Old Positions While Confirming
-                                self.status_overlay.set_line(1, "New Teleport: ", f"{max_jump:.0f}px > {TELEPORT_THRESHOLD}px")
-                                # print(f"🔍 New teleport candidate detected (jump: {max_jump:.0f}px > {TELEPORT_THRESHOLD}px threshold) - Starting confirmation")
-                                fish_x = last_fish_x
-                                fish_x2 = last_fish_x2
-                                left_x = last_left_x
-                                right_x = last_right_x
-                        else:
-                            # Normal Movement - Accept Immediately And Reset Teleport Tracking
-                            last_fish_x = fish_x
-                            last_fish_x2 = fish_x2
-                            last_left_x = left_x
-                            last_right_x = right_x
-                            potential_teleport_target_left = None
-                            potential_teleport_target_right = None
-                            potential_teleport_left_bar = None
-                            potential_teleport_right_bar = None
-                            teleport_first_detected_time = None
-                    else:
-                        # First Run - Just Accept Positions
-                        last_fish_x = fish_x
-                        last_fish_x2 = fish_x2
-                        last_left_x = left_x
-                        last_right_x = right_x
-                # Line Mode Previously Never Set Bar_Detected / Bar_Center, So
-                # The Overlay Could Move (left_x/right_x) While Predictive
-                # Velocity Stayed At 0 (Bar_Center Frozen At Last_Bar_Center).
-                if left_x is not None and right_x is not None:
-                    bar_detected = True
+                    # Edge Stuck Check (prevent bar from being frozen at the edge)
                     bar_size = right_x - left_x
-                    bar_center = (left_x + right_x) / 2.0
-                if fish_x is not None:
-                    fish_detected = True
+                    last_bar_size = last_right_x - last_left_x
+                    if bar_size > last_bar_size:
+                        # Case 1: Left bar stuck at left edge
+                        if left_x < 10:
+                            left_x = lines[1]
+                        elif right_x > (fish_width - 10):
+                            right_x = lines[len(lines) - 1]
+
+                bar_detected = True if left_x is not None and right_x is not None else False
+                fish_detected = True if fish_x is not None and fish_x2 is not None else False
+                if left_x is not None and right_x is not None:
+                    if right_x < left_x:
+                        left_x, right_x = right_x, left_x
+                if fish_x is not None and fish_x2 is not None:
+                    if fish_x2 < fish_x:
+                        fish_x, fish_x2 = fish_x2, fish_x
+                self.status_overlay.set_line(1, "Initial Fish Gap: ", initial_target_gap)
             # Friend And Fish Restart
             if restart_method == "friend_area":
                 friend_x, friend_y = self.pixel_search_all(friend_img, "friends_color", "friends_tolerance")

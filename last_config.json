@@ -5,7 +5,7 @@
         "shake": {
             "x": 0.1041,
             "y": 0.0935,
-            "width": 0.7916999999999998,
+            "width": 0.7917,
             "height": 0.7058
         },
         "fish": {
@@ -18,10 +18,10 @@
         "fish_2_bellona": null,
         "fish_tranquility": null,
         "friend": {
-            "x": 0.0046,
+            "x": 0.004600000000000001,
             "y": 0.9031,
             "width": 0.0355,
-            "height": 0.08500000000000002
+            "height": 0.085
         },
         "totem": null,
         "lullaby": null,
