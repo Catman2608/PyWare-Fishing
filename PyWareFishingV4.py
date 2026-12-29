@@ -2896,44 +2896,121 @@ class Api:
 
         self.set_status(f"Took a screenshot of {', '.join(saved)}")
     def _enumerate_windows(self):
-        """Cross-platform window list (similar to PyWareAutomateV3.refresh_windows).
-        Returns a list of dicts with keys: title, exe, left, top, width, height.
+        """Cross-platform window list (similar to SolarAutomateV3.refresh_windows).
+        Returns a list of dicts with keys: title, exe, hwnd, left, top, width, height.
         """
         windows = []
         if sys.platform == "win32":
-            if gw is None:
-                return windows
-
+            # Pure ctypes EnumWindows path.
+            # Avoids pygetwindow which breaks on Python 3.13+/3.14 with:
+            # ctypes.ArgumentError: expected LP_RECT instance instead of pointer to RECT
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            for window in gw.getAllWindows():
-                title = window.title or ""
-                hwnd = getattr(window, "_hWnd", None) or getattr(window, "_hwnd", None)
-                exe = ""
-                if hwnd:
+
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long),
+                    ("top", ctypes.c_long),
+                    ("right", ctypes.c_long),
+                    ("bottom", ctypes.c_long),
+                ]
+
+            # Explicit argtypes so byref(RECT) is accepted as LP_RECT
+            user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+            user32.GetWindowRect.restype = wintypes.BOOL
+            user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+            user32.GetWindowTextLengthW.restype = ctypes.c_int
+            user32.GetWindowTextW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE, wintypes.DWORD, ctypes.c_wchar_p, ctypes.POINTER(wintypes.DWORD)
+            ]
+            kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            collected = []
+
+            def _enum_callback(hwnd, lparam):
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    length = user32.GetWindowTextLengthW(hwnd)
+                    title = ""
+                    if length > 0:
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, buf, length + 1)
+                        title = buf.value or ""
+                    rect = RECT()
+                    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                        return True
+                    left = int(rect.left)
+                    top = int(rect.top)
+                    width = int(rect.right - rect.left)
+                    height = int(rect.bottom - rect.top)
+                    # Skip empty/tiny windows early
+                    if width < 1 or height < 1:
+                        return True
+
+                    exe = ""
                     try:
                         pid = wintypes.DWORD()
                         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
-                        if handle:
-                            try:
-                                size = wintypes.DWORD(260)
-                                buf = ctypes.create_unicode_buffer(size.value)
-                                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-                                    exe = os.path.basename(buf.value) or ""
-                            finally:
-                                kernel32.CloseHandle(handle)
+                        if pid.value:
+                            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+                            if handle:
+                                try:
+                                    size = wintypes.DWORD(260)
+                                    buf = ctypes.create_unicode_buffer(size.value)
+                                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                                        exe = os.path.basename(buf.value) or ""
+                                finally:
+                                    kernel32.CloseHandle(handle)
                     except Exception:
                         exe = ""
-                windows.append({ "title": title, "exe": exe, "left": int(getattr(window, "left", 0) or 0), "top": int(getattr(window, "top", 0) or 0), "width": int(getattr(window, "width", 0) or 0), "height": int(getattr(window, "height", 0) or 0), })
+
+                    collected.append({
+                        "title": title,
+                        "exe": exe,
+                        "hwnd": int(hwnd),
+                        "left": left,
+                        "top": top,
+                        "width": width,
+                        "height": height,
+                    })
+                except Exception:
+                    pass
+                return True
+
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows(WNDENUMPROC(_enum_callback), 0)
+            windows.extend(collected)
         elif sys.platform == "darwin":
-            window_list = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListExcludeDesktopElements | Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+            window_list = Quartz.CGWindowListCopyWindowInfo(
+                Quartz.kCGWindowListExcludeDesktopElements | Quartz.kCGWindowListOptionOnScreenOnly,
+                Quartz.kCGNullWindowID,
+            )
             for window in window_list or []:
                 owner = window.get(Quartz.kCGWindowOwnerName, "") or ""
                 title = window.get(Quartz.kCGWindowName, "") or ""
                 bounds = window.get(Quartz.kCGWindowBounds, {}) or {}
-                windows.append({ "title": title, "exe": owner, "left": int(bounds.get("X", 0) or 0), "top": int(bounds.get("Y", 0) or 0), "width": int(bounds.get("Width", 0) or 0), "height": int(bounds.get("Height", 0) or 0), })
+                hwnd = window.get(Quartz.kCGWindowNumber, 0) or 0
+                windows.append({
+                    "title": title,
+                    "exe": owner,
+                    "hwnd": int(hwnd) if hwnd else 0,
+                    "left": int(bounds.get("X", 0) or 0),
+                    "top": int(bounds.get("Y", 0) or 0),
+                    "width": int(bounds.get("Width", 0) or 0),
+                    "height": int(bounds.get("Height", 0) or 0),
+                })
         elif sys.platform.startswith("linux"):
             try:
                 disp = _get_xdisplay()
@@ -2989,7 +3066,15 @@ class Api:
                         except Exception:
                             pass
 
-                        windows.append({ "title": title or "", "exe": exe, "left": int(left or 0), "top": int(top or 0), "width": int(width or 0), "height": int(height or 0), })
+                        windows.append({
+                            "title": title or "",
+                            "exe": exe,
+                            "hwnd": int(win_id),
+                            "left": int(left or 0),
+                            "top": int(top or 0),
+                            "width": int(width or 0),
+                            "height": int(height or 0),
+                        })
             except Exception:
                 pass
 
